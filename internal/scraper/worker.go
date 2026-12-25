@@ -2,6 +2,7 @@ package scraper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ type chapterResult struct {
 	path   string
 	cached bool
 	err    error
+	retry  bool
 }
 
 // Only the coordinator publishes; dropping an old intermediate event leaves a
@@ -51,41 +53,98 @@ func (e *Engine) run(ctx context.Context, adapter search.SiteAdapter, meta searc
 		workers.Add(1)
 		go e.work(ctx, adapter, cacheDir, jobs, results, &workers)
 	}
-	go func() {
-		defer close(jobs)
-		for i, chapter := range chapters {
+	paths := make([]string, len(chapters))
+	failures := make(map[int]error)
+	// Dispatch directly from the original plan. Subsequent rounds retain
+	// only the indices of the still-missing, retryable chapters.
+	var pending []int
+rounds:
+	for round := 0; ; round++ {
+		count := len(chapters)
+		if round > 0 {
+			count = len(pending)
+		}
+		var next []int
+		var serverDelay time.Duration
+		for sent, received := 0, 0; received < count; {
+			var send chan<- chapterJob
+			var job chapterJob
+			if sent < count {
+				index := sent
+				if round > 0 {
+					index = pending[sent]
+				}
+				send, job = jobs, chapterJob{index: index, chapter: chapters[index]}
+			}
+			var result chapterResult
 			select {
 			case <-ctx.Done():
-				return
-			case jobs <- chapterJob{index: i, chapter: chapter}:
+				break rounds
+			case send <- job:
+				sent++
+				continue
+			case result = <-results:
+				received++
 			}
-		}
-	}()
-	go func() { workers.Wait(); close(results) }()
-	paths := make([]string, len(chapters))
-	failed := make([]FailedChapter, 0)
-	for result := range results {
-		chapter := chapters[result.index]
-		event := state
-		event.ChapterIndex, event.ChapterTitle, event.ChapterURL = result.index, chapter.Title, chapter.URL
-		event.Error, event.Done, event.Cached = result.err, result.err == nil, result.cached
-		if result.err != nil {
-			failed = append(failed, FailedChapter{Index: result.index, Title: chapter.Title, URL: chapter.URL, Error: result.err.Error()})
-			state.Failed++
-		} else {
-			paths[result.index] = result.path
-			state.Completed++
-			if result.cached {
-				state.CachedCount++
+			// A source can lower its ceiling mid-book after human verification.
+			if policy, ok := adapter.(search.ScrapePolicyProvider); ok {
+				e.tightenPolicy(policy)
 			}
+			chapter := chapters[result.index]
+			event := state
+			event.ChapterIndex, event.ChapterTitle, event.ChapterURL = result.index, chapter.Title, chapter.URL
+			event.Error, event.Done, event.Cached = result.err, result.err == nil, result.cached
+			_, wasFailed := failures[result.index]
+			if result.err != nil {
+				failures[result.index] = result.err
+				if !wasFailed {
+					state.Failed++
+				}
+				if result.retry && round < e.cfg.RetryCount {
+					next = append(next, result.index)
+					serverDelay = max(serverDelay, transport.RetryAfter(result.err))
+				}
+			} else {
+				if wasFailed {
+					delete(failures, result.index)
+					state.Failed--
+				}
+				paths[result.index] = result.path
+				state.Completed++
+				if result.cached {
+					state.CachedCount++
+				}
+			}
+			event.Completed, event.Failed, event.CachedCount = state.Completed, state.Failed, state.CachedCount
+			publishProgress(progress, event)
 		}
-		event.Completed, event.Failed, event.CachedCount = state.Completed, state.Failed, state.CachedCount
-		publishProgress(progress, event)
+		if ctx.Err() != nil || len(next) == 0 {
+			break
+		}
+		e.mu.Lock()
+		e.requestedWorkers = max(int64(1), e.concurrency/2)
+		current := min(e.requestedRate, e.maxRate)
+		e.requestedRate = min(current, max(SpeedSlow.rateLimit(), current/2))
+		e.applyPolicyLocked()
+		e.mu.Unlock()
+		state.Phase = "backfilling"
+		publishProgress(progress, state)
+		if waitContext(ctx, max(retryDelay(e.cfg.RetryDelay, round+1), serverDelay)) != nil {
+			break
+		}
+		pending = next
 	}
+	close(jobs)
+	workers.Wait()
 	if err := ctx.Err(); err != nil {
 		state.Phase, state.Error = "canceled", err
 		publishProgress(progress, state)
 		return
+	}
+	failed := make([]FailedChapter, 0, len(failures))
+	for index, err := range failures {
+		chapter := chapters[index]
+		failed = append(failed, FailedChapter{Index: index, Title: chapter.Title, URL: chapter.URL, Error: err.Error()})
 	}
 	sort.Slice(failed, func(i, j int) bool { return failed[i].Index < failed[j].Index })
 	manifestPath := filepath.Join(e.cfg.OutputDir, bookOutputStem(meta)+".failed.json")
@@ -99,7 +158,7 @@ func (e *Engine) run(ctx context.Context, adapter search.SiteAdapter, meta searc
 		}
 	}
 	if state.Completed == 0 {
-		state.Phase, state.Error = "failed", fmt.Errorf("all %d chapter pages failed", len(chapters))
+		state.Phase, state.Error = "failed", fmt.Errorf("all %d chapter pages failed; first failure (%s): %w", len(chapters), failed[0].Title, failures[failed[0].Index])
 		publishProgress(progress, state)
 		return
 	}
@@ -118,6 +177,16 @@ func (e *Engine) run(ctx context.Context, adapter search.SiteAdapter, meta searc
 	state.OutputFile, state.Phase = outputFile, "completed"
 	if len(failed) > 0 {
 		state.Phase = "partial"
+		if auth, ok := adapter.(search.CredentialsAuthenticator); ok && !auth.IsAuthenticated() {
+			state.Error = fmt.Errorf("%s 登录或验证未完成，请重新登录后从书库回填失败章节", adapter.Name())
+			for _, item := range failed {
+				var guided interface{ Guidance() string }
+				if errors.As(failures[item.Index], &guided) {
+					state.Error = fmt.Errorf("%w：%v。%s", state.Error, failures[item.Index], guided.Guidance())
+					break
+				}
+			}
+		}
 	} else {
 		if err := os.RemoveAll(cacheDir); err != nil {
 			state.Phase, state.Error = "failed", fmt.Errorf("remove completed checkpoint cache: %w", err)
@@ -168,34 +237,18 @@ func (e *Engine) fetchChapter(ctx context.Context, adapter search.SiteAdapter, c
 	if auth, ok := adapter.(search.CredentialsAuthenticator); ok && auth.RequiresAuthentication() && !auth.IsAuthenticated() {
 		return chapterResult{index: job.index, err: &transport.PermanentError{Err: fmt.Errorf("source authentication is required")}}
 	}
-	var content string
-	var lastErr error
-	for attempt := range e.cfg.RetryCount + 1 {
-		if attempt > 0 {
-			delay := max(retryDelay(e.cfg.RetryDelay, attempt), transport.RetryAfter(lastErr))
-			if err := waitContext(ctx, delay); err != nil {
-				return chapterResult{index: job.index, err: err}
-			}
-		}
-		if err := e.limiter.Wait(ctx); err != nil {
-			return chapterResult{index: job.index, err: err}
-		}
-		content, lastErr = adapter.GetChapterContent(ctx, job.chapter.URL)
-		if err := ctx.Err(); err != nil {
-			return chapterResult{index: job.index, err: err}
-		}
-		if lastErr == nil && strings.TrimSpace(content) == "" {
-			lastErr = &transport.PermanentError{Err: fmt.Errorf("empty chapter content")}
-		}
-		if lastErr == nil {
-			break
-		}
-		if !transport.CanRetry(lastErr) {
-			break
-		}
+	if err := e.limiter.Wait(ctx); err != nil {
+		return chapterResult{index: job.index, err: err}
 	}
-	if lastErr != nil {
-		return chapterResult{index: job.index, err: lastErr}
+	content, err := adapter.GetChapterContent(ctx, job.chapter.URL)
+	if err := ctx.Err(); err != nil {
+		return chapterResult{index: job.index, err: err}
+	}
+	if err != nil {
+		return chapterResult{index: job.index, err: err, retry: transport.CanRetry(err)}
+	}
+	if strings.TrimSpace(content) == "" {
+		return chapterResult{index: job.index, err: &transport.PermanentError{Err: fmt.Errorf("empty chapter content")}}
 	}
 	if err := writeChapterCheckpoint(cacheDir, job.chapter.URL, content); err != nil {
 		return chapterResult{index: job.index, err: err}

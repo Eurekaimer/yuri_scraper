@@ -1,8 +1,7 @@
 # YuriScraper Architecture
 
-YuriScraper is a multi-source terminal downloader with two front ends over one
-application service: a Bubble Tea TUI for browsing and a command line for
-scripting. Site parsers, task scheduling, converters, and local persistence are
+YuriScraper has three front ends over one application service: YURI (MyGo), a Bubble
+Tea TUI and a CLI. Site parsers, task scheduling, converters, and local persistence are
 independent of the interface so that adding a source or a client does not
 duplicate the application.
 
@@ -12,6 +11,7 @@ duplicate the application.
 flowchart TD
     CLI["Command line"] --> App["internal/app service"]
     TUI["Bubble Tea TUI"] --> App
+    GUI["YURI · MyGo webview"] --> App
     App --> Registry["Source registry"]
     Registry --> S52["52shuku adapter"]
     Registry --> Yamibo["Yamibo adapter"]
@@ -35,6 +35,7 @@ and receive credentials from the in-memory TUI form or the terminal prompt.
 | `cmd/yuri_scraper` | Command routing, flags, exit codes, installer entry, program startup |
 | `internal/app` | Search/plan/download use cases, one active task, cancellation, history commit |
 | `internal/tui` | List/text/modal contexts, layouts, theme, skippable startup screen |
+| `internal/gui` | Embedded MyGo interface; loopback-only, private per-run link and authenticated API |
 | `internal/library` | Reconciles history with reader files; open, reveal, recoverable trash |
 | `internal/install` | Builds and atomically installs a user-level command and config locator |
 | `internal/diagnostics` | Private bounded JSONL logs, safe failure classification, recovery guidance |
@@ -48,7 +49,7 @@ and receive credentials from the in-memory TUI form or the terminal prompt.
 | `internal/store` | Configuration, atomic JSON history, library lock, path resolution |
 | `internal/buildinfo` | Version normalization and user-visible build identity |
 
-Dependency rule: `tui` and `cmd` call `app`; `app` calls `search`/`scraper`/
+Dependency rule: `gui`, `tui` and `cmd` call `app`; `app` calls `search`/`scraper`/
 `store`/`library`. No business package imports Bubble Tea, and no source
 adapter writes metadata or decides file paths.
 
@@ -122,13 +123,17 @@ body closes, covers redirect hops and bounds decoded bodies. A response larger
 than the cap is a permanent error rather than a silently truncated page.
 
 The 52shuku transport adds randomized spacing between token releases. Yamibo
-instead uses its own shared page-request limiter and a pool of browser tabs
-sharing the isolated authenticated session; worker concurrency and the active
-speed tier further bound chapter downloads. Page resources loaded by Chrome are
-not counted as individual page navigations.
+uses a shared page-request limiter. On a challenge, one visible window receives
+the same-origin session; concurrent requests wait for it and retry their own URLs.
+Reads on the session tab are serialized, and a mid-session check lowers the page
+limit to at most one per second. Closing or timing out the check requires a new
+login, not a new window per chapter. Chrome subresources are not page navigations.
 
-Every attempt, including retries, waits on the same token bucket. Retry delays
-use exponential backoff capped at 30 seconds plus small deterministic jitter.
+Every attempt, including retries, waits on the same token bucket. A backfill
+round retries only transient failures from the previous round, halves the
+budget down to one worker and the slow rate (never raising a lower limit),
+and waits for the greater of exponential backoff (capped at 30 seconds) and
+server guidance. `retry_count` bounds additional rounds; cancellation preserves checkpoints.
 `Transport.HTTPError` carries status codes and `Retry-After`; the error
 classifier retries only temporary network failures and an explicit set of status
 codes. Unknown parser failures are permanent, so a changed site fails fast
@@ -196,7 +201,7 @@ The current `.diagnostics.log` and one `.1` backup are limited to 2 MiB each wit
 0600 permissions; rotation serializes writes within the process. `logs` and the
 TUI reader read at most 64 KiB / 100 lines without creating a log. Opening a log
 failure produces an explicit warning and does not prevent use of the app.
-Recovery is user-controlled: `r` retries, `x` cancels, `Esc` returns, and existing
+After automatic backfill, `r` retries, `x` cancels, `Esc` returns, and existing
 results/cache survive. No automatic source switch or access-control bypass.
 
 Configuration lookup still honors the installed locator, but an unavailable

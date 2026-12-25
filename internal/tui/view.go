@@ -281,7 +281,7 @@ func (m *Model) renderProgressContent(w int) string {
 	b.WriteString(TitleStyle.Render(truncate(clean(m.activeBook.Title), w)) + "\n\n")
 	b.WriteString(HighlightStyle.Render(stateLabel(m.progress.state)) + "\n")
 	if m.progress.total > 0 {
-		ratio := float64(m.progress.completed+m.progress.failed) / float64(m.progress.total)
+		ratio := float64(m.progress.completed) / float64(m.progress.total)
 		b.WriteString(renderBar(ratio, max(1, w-7)) + fmt.Sprintf(" %3.0f%%\n", ratio*100))
 	}
 	b.WriteString(fmt.Sprintf("\n章节 %d/%d · 失败 %d · 缓存 %d\n", m.progress.completed, m.progress.total, m.progress.failed, m.progress.cached))
@@ -418,6 +418,8 @@ func stateLabel(state string) string {
 		return "正在规划"
 	case "downloading":
 		return "正在下载"
+	case "backfilling":
+		return "正在回填失败章节"
 	case "exporting":
 		return "正在导出"
 	case "completed":

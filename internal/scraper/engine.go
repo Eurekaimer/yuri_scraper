@@ -211,6 +211,21 @@ func (e *Engine) applyPolicyLocked() {
 	e.changed = make(chan struct{})
 }
 
+func (e *Engine) tightenPolicy(policy search.ScrapePolicyProvider) {
+	workers, rps := policy.MaxConcurrency(), policy.MaxRequestsPerSecond()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if workers > 0 && workers < e.maxWorkers || rps > 0 && rps < e.maxRate {
+		if workers > 0 {
+			e.maxWorkers = min(workers, e.maxWorkers)
+		}
+		if rps > 0 {
+			e.maxRate = min(rps, e.maxRate)
+		}
+		e.applyPolicyLocked()
+	}
+}
+
 func (e *Engine) acquireWorker(ctx context.Context) error {
 	for {
 		if err := ctx.Err(); err != nil {

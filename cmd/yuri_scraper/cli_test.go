@@ -25,7 +25,7 @@ func TestHelpAndVersionBypassConfiguration(t *testing.T) {
 	t.Setenv("YURI_SCRAPER_CONFIG", config)
 	for _, arguments := range [][]string{
 		{"--help"}, {"--version"}, {"-version"}, {"version"},
-		{"version", "--help"}, {"tui", "--help"}, {"search", "--help"},
+		{"version", "--help"}, {"tui", "--help"}, {"gui", "--help"}, {"search", "--help"},
 		{"download", "--help"}, {"library", "remove", "--help"},
 		{"config", "--help"}, {"install", "--help"}, {"repair", "--help"},
 	} {
@@ -56,7 +56,7 @@ func TestInvalidCommandsFailBeforeApplicationInitialization(t *testing.T) {
 		{"search", "query", "--source", "unknown"}, {"config", "change"},
 		{"remove", "id"}, {"library", "forget", "id"}, {"library", "unknown"},
 		{"search", "query", "--concurrency", "2"},
-		{"repair"}, {"repair", "x.txt"},
+		{"repair"}, {"repair", "x.txt"}, {"gui", "extra"}, {"gui", "--password", "secret"},
 	} {
 		t.Run(strings.Join(arguments, " "), func(t *testing.T) {
 			var stdout, stderr bytes.Buffer

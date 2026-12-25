@@ -1,14 +1,14 @@
-[![Go](https://img.shields.io/badge/Go-1.26.5+-00ADD8?logo=go&style=flat)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.27.3+-00ADD8?logo=go&style=flat)](https://go.dev/)
 [![Version](https://img.shields.io/badge/v0.7.0-7C3AED?style=flat)](https://github.com/Eurekaimer/yuri_scraper/releases)
 [![CI](https://github.com/Eurekaimer/yuri_scraper/actions/workflows/ci.yml/badge.svg)](https://github.com/Eurekaimer/yuri_scraper/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-green?style=flat)](LICENSE)
 
 # YuriScraper
 
-> 本地优先、多来源的终端电子书下载器。
+> 本地优先、多来源的电子书下载器。
 
-YuriScraper 是 Go 编写的键盘流程序：Bubble Tea TUI 负责浏览，命令行负责
-脚本化，两者共用同一个应用服务。v0.7.0 把下载生命周期从界面移到
+YURI 桌面窗口、Bubble Tea 终端界面和命令行共用同一个 Go 应用服务和书库。
+v0.7.0 把下载生命周期从界面移到
 `internal/app`，新增 `search`/`download`/`library`/`config`/`install`
 子命令与 JSON 输出，导出改为逐章流式写入，并让配置里的并发与速率真正生效。
 
@@ -21,7 +21,7 @@ YuriScraper 是 Go 编写的键盘流程序：Bubble Tea TUI 负责浏览，命�
 | 52书库 | 公开访问 | 搜索、元数据、章节下载 |
 | 百合会 | 账号密码 | 论坛搜索、目录/电梯识别、楼层正文下载 |
 
-百合会账号和密码在 TUI 内或终端提示符中输入。遇到网站安全验证时，程序会打开
+百合会账号和密码在 YURI 桌面窗口、TUI 内或终端提示符中输入。遇到网站安全验证时，程序会打开
 独立的 Chrome、Chromium 或 Edge 窗口；请在窗口中完成验证。搜索和下载会继续使用
 同一个浏览器会话。账号、密码和会话 Cookie 不会写入配置、历史或日志。
 下载优先使用帖子目录；没有可用目录时只提取楼主正文。作者楼层扫描受
@@ -52,6 +52,17 @@ go run ./cmd/yuri_scraper/ install            # 构建 ~/.local/bin/yuri-scraper
 ```bash
 go build -trimpath -ldflags="-s -w -X main.Version=0.7.0" -o yuri-scraper ./cmd/yuri_scraper/
 ```
+
+## YURI 桌面窗口
+
+运行 `yuri-scraper gui`（源码版 `go run ./cmd/yuri_scraper gui`）启动 [MyGo](https://mygo.run/docs/getting-started) 桌面窗口。Linux 需要 GTK 4.14+ 和 WebKitGTK 6.0，Windows 需要 WebView2。关闭窗口会取消下载并保留缓存。没有系统 WebView 时可改用 `gui --no-open`，手动在浏览器中打开终端打印的私有链接，终端按 `Ctrl+C` 退出。链接仅本次有效，请勿分享。
+
+1. 选择书源搜索，或展开「通过链接下载」。使用百合会时先登录。
+2. 登录后下载中也可能触发安全验证。程序会暂停新请求，打开或唤起一个独立的 Chrome、Chromium 或 Edge 窗口。请在 3 分钟内人工完成验证，保持窗口打开；程序会自动重取受阻页面，串行降至每秒最多一次。
+3. 已有部分下载：使用**原书库**，登录后点「书库 → 回填失败章节」。保留 `.cache` 和 `.failed.json`；已有正文不再请求。命令行可用 `library list --json` 查 ID，再运行 `yuri-scraper retry ID`。`repair` 只修排版，不能补正文。
+4. 验证窗口被关闭、超时或找不到兼容浏览器时，检查图形桌面及浏览器安装，重新登录再回填。百合会验证使用的浏览器独立于 YURI 桌面窗口。
+
+网络超时、HTTP 429 和可重试的服务端错误会在本轮结束后自动回填，只重试仍失败的页面。`retry_count` 是额外轮数（默认 3，0 关闭），逐轮降速并延长等待，遵守 `Retry-After`，可随时取消。权限不足、404 或解析错误不会无限重试。未补齐的部分保留失败清单和缓存。
 
 ## 命令行
 
@@ -177,9 +188,8 @@ YuriScraper 配置的文件不会被静默采用。
 | `4` | 高速 | 24 | 8 |
 | `5` | 极速 | 32 | 12 |
 
-实际预算不超过来源配置；百合会最高 12 并发、每秒 10 次页面请求。百合会浏览器
-会话会复用登录状态并并行请求，不需要复制 Cookie。高速档可能触发网站限流或安全
-验证，遇到拦截时请降低档位或稍后重试；较低的 `yamibo` 配置始终优先生效。
+实际预算不超过来源配置；百合会原生请求最高 12 并发、每秒 10 次页面请求。
+进入浏览器会话后复用同一个标签页，页面请求串行执行，无需手动复制 Cookie。
 
 `startup.animation` 接受 `sweep`、`static`、`off`；`reduced_motion`、设置
 `NO_COLOR` 或 `TERM=dumb` 同样会关闭动画。

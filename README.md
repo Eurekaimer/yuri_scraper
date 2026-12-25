@@ -1,14 +1,13 @@
-[![Go](https://img.shields.io/badge/Go-1.26.5+-00ADD8?logo=go&style=flat)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.27.3+-00ADD8?logo=go&style=flat)](https://go.dev/)
 [![Version](https://img.shields.io/badge/v0.7.0-7C3AED?style=flat)](https://github.com/Eurekaimer/yuri_scraper/releases)
 [![CI](https://github.com/Eurekaimer/yuri_scraper/actions/workflows/ci.yml/badge.svg)](https://github.com/Eurekaimer/yuri_scraper/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-green?style=flat)](LICENSE)
 
 # YuriScraper
 
-> A local-first, multi-source terminal ebook downloader.
+> A local-first, multi-source ebook downloader.
 
-YuriScraper is a keyboard-driven Go application: a Bubble Tea TUI for browsing
-and a scriptable command line sharing the same application service. v0.7.0
+The YURI desktop window, Bubble Tea TUI and scriptable CLI share a Go application service and library. v0.7.0
 moves the download lifecycle out of the UI, adds `search`/`download`/`library`/
 `config`/`install` subcommands with JSON output, streams chapters into TXT and
 EPUB without holding a whole book in memory, and makes the configured
@@ -23,7 +22,7 @@ concurrency and rate limit authoritative for 52shuku.
 | 52shuku | Public | Search, metadata, chapter download |
 | Yamibo | Account/password | Forum search, catalog/elevator detection, post download |
 
-Enter Yamibo credentials in the TUI or terminal prompt. If the site requires a
+Enter Yamibo credentials in YURI, the TUI or terminal prompt. If the site requires a
 security check, complete it in the separate Chrome, Chromium, or Edge window.
 Searches and downloads use that same browser session. Credentials and cookies
 are not written to configuration, history, or logs.
@@ -56,6 +55,14 @@ Build from source directly:
 ```bash
 go build -trimpath -ldflags="-s -w -X main.Version=0.7.0" -o yuri-scraper ./cmd/yuri_scraper/
 ```
+
+## YURI desktop and partial downloads
+
+Run `yuri-scraper gui` (from source: `go run ./cmd/yuri_scraper gui`). The [MyGo](https://mygo.run/docs/getting-started) window uses the system webview (GTK 4.14+ and WebKitGTK 6.0 on Linux, WebView2 on Windows). Closing it cancels the job but preserves checkpoints. Without a webview, `gui --no-open` prints a private local link for a browser instead. Do not share it; press Ctrl+C in the terminal to exit.
+
+- Search or enter a book URL. Sign in before using Yamibo. If a download triggers a check, complete it within three minutes in the isolated Chrome, Chromium or Edge window. Keep that window open: blocked requests resume there, serially at up to one page per second.
+- For an existing partial book, use the original library, sign in and click **回填失败章节**. Alternatively use `library list --json` then `yuri-scraper retry ID`. Keep the cache and failure manifest. A canceled check, closed window or unavailable browser may require installing a supported browser and signing in again.
+- Only transient failures enter automatic backfill rounds (`retry_count`, default 3, 0 disables). Each round slows down, waits for exponential backoff and respects `Retry-After`. Successful pages stay cached. Permission and parsing failures are not retried automatically.
 
 ## Command line
 
@@ -182,10 +189,8 @@ change speed:
 | `4` | Turbo | 24 | 8 |
 | `5` | Extreme | 32 | 12 |
 
-Source limits still apply. Yamibo allows up to 12 workers and 10 page requests
-per second; concurrent browser tabs share one authenticated session. High
-speeds can trigger rate limits or security challenges: lower the tier or retry
-later if blocked. Lower `yamibo` limits in your configuration remain binding.
+Yamibo allows up to 12 workers and 10 page requests per second for native requests.
+Browser reads share one session tab and run serially. Lower `yamibo` limits remain binding.
 
 `startup.animation` accepts `sweep`, `static`, or `off`. `reduced_motion`, a
 `NO_COLOR` environment, or `TERM=dumb` disables motion as well.

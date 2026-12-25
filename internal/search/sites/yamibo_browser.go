@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Eurekaimer/yuri_scraper/internal/transport"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
@@ -25,36 +26,25 @@ const (
 	yamiboBrowserLoginWait = 180 * time.Second
 	yamiboBrowserAuthWait  = 180 * time.Second
 	yamiboBrowserPageWait  = 90 * time.Second
-	yamiboBrowserWAFWait   = 30 * time.Second
+	yamiboBrowserWAFWait   = 3 * time.Minute
 	yamiboBrowserStartWait = 60 * time.Second
 	yamiboBrowserPoll      = 400 * time.Millisecond
 )
 
 const yamiboLoginFormSelector = `form[action*='mod=logging'][action*='action=login']`
 
-// yamiboBrowser keeps one isolated browser context for a challenged Yamibo
-// session. Pressing the login form and later page loads happen in that context
-// so the site sees the same browser session; cookies are never copied out.
-//
-// The context is a dedicated incognito BrowserContext created through CDP, so
-// the login tab and every page tab share it. Page requests run on background
-// tabs of that context; each request leases one tab, so different pages can
-// load at the same time without sharing a document.
+// yamiboBrowser owns one isolated session tab. Fetches and interactive
+// navigations use the same document, so only one can run at a time.
 type yamiboBrowser struct {
 	tabCtx        context.Context
 	tabCancel     context.CancelFunc
 	browserCancel context.CancelFunc
 	allocCancel   context.CancelFunc
-	// mu serialises login against page requests while leaving page requests
-	// free to run in parallel with each other.
-	mu        sync.RWMutex
-	closed    atomic.Bool
-	closeOnce sync.Once
-
-	// fetchMu serialises page reads on the session tab. The tab is the
-	// visible window's tab that login used, so it always receives page events.
-	fetchMu sync.Mutex
-	done    chan struct{}
+	closed        atomic.Bool
+	verifying     atomic.Bool
+	closeOnce     sync.Once
+	slot          chan struct{}
+	done          chan struct{}
 }
 
 var errYamiboBrowserStartTimeout = errors.New("yamibo browser start timed out")
@@ -99,6 +89,7 @@ func newYamiboBrowser(ctx context.Context, headless bool) (*yamiboBrowser, error
 		browserCancel: browserCancel,
 		allocCancel:   allocCancel,
 		done:          make(chan struct{}),
+		slot:          make(chan struct{}, 1),
 	}
 	deadline := time.Now().Add(yamiboBrowserStartWait)
 
@@ -214,8 +205,6 @@ func (b *yamiboBrowser) login(ctx context.Context, baseURL, username, password s
 		return yamiboBrowserError("百合会登录页面的地址异常", "请检查网站地址后重试。", nil)
 	}
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.closed.Load() {
 		return yamiboBrowserError("百合会浏览器会话已关闭", "请重新登录。", nil)
 	}
@@ -328,69 +317,62 @@ func (b *yamiboBrowser) document(ctx context.Context, baseURL, rawURL string, li
 		)
 	}
 
-	// Login owns the whole browser while it runs. Page requests only take the
-	// shared side of the lock, so different chapters can load at the same time.
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if b.closed.Load() {
-		return nil, yamiboBrowserError("百合会浏览器会话已关闭", "请重新输入账号密码登录。", nil)
+	// Queued requests must not consume their page timeout or accumulate rate
+	// tokens during the human check. A canceled waiter never touches the tab.
+	select {
+	case b.slot <- struct{}{}:
+		defer func() { <-b.slot }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-b.done:
+		return nil, yamiboBrowserError("百合会浏览器会话已关闭", "请重新登录。", nil)
 	}
-
-	waitCtx, cancelWait := b.operationContext(ctx, yamiboBrowserPageWait)
-	defer cancelWait()
-	// Waiting for the site's rate budget must not hold a tab.
-	if limiter != nil {
-		if err := limiter.Wait(waitCtx); err != nil {
-			return nil, b.documentError(ctx, waitCtx, err)
+	for attempt := 0; ; attempt++ {
+		if b.closed.Load() {
+			return nil, yamiboBrowserError("百合会浏览器会话已关闭", "请重新登录。", nil)
 		}
-	}
-
-	b.fetchMu.Lock()
-	defer b.fetchMu.Unlock()
-	result, err := b.fetch(waitCtx, rawURL)
-	if err != nil {
-		return nil, b.documentError(ctx, waitCtx, err)
-	}
-	if !sameYamiboOrigin(baseURL, result.URL) {
-		return nil, yamiboBrowserError(
-			"百合会页面跳转到了其他网站",
-			"为防止账号信息泄露，请求已停止；请稍后重试或联系网站管理员。",
-			nil,
-		)
-	}
-	headers := http.Header{}
-	if result.RetryAfter != "" {
-		headers.Set("Retry-After", result.RetryAfter)
-	}
-	if isYamiboWAF(result.Status, headers, []byte(result.Body)) {
-		// A challenge can need a human. Load the page for real, let the user
-		// finish verification, then read the result with one more fetch.
-		if err := b.solveChallenge(waitCtx, rawURL, baseURL); err != nil {
+		waitCtx, cancel := b.operationContext(ctx, yamiboBrowserPageWait)
+		if err := limiter.Wait(waitCtx); err != nil {
+			err = b.documentError(ctx, waitCtx, err)
+			cancel()
 			return nil, err
 		}
-		result, err = b.fetch(waitCtx, rawURL)
+		result, err := b.fetch(waitCtx, rawURL)
 		if err != nil {
-			return nil, b.documentError(ctx, waitCtx, err)
+			err = b.documentError(ctx, waitCtx, err)
+			cancel()
+			return nil, err
 		}
-		if isYamiboWAF(result.Status, headers, []byte(result.Body)) {
-			return nil, yamiboBrowserError(
-				"百合会的网站安全验证拦截了页面请求",
-				"请在打开的浏览器窗口完成验证后重试；如仍被拦截，请稍后重试或联系网站管理员。",
-				nil,
-			)
+		cancel()
+		if !sameYamiboOrigin(baseURL, result.URL) {
+			return nil, yamiboBrowserError("百合会页面跳转到了其他网站", "请检查帖子链接。", nil)
 		}
+		headers := http.Header{}
+		headers.Set("Retry-After", result.RetryAfter)
+		headers.Set("Server", result.Server)
+		body := []byte(result.Body)
+		if !isYamiboWAF(result.Status, headers, body) {
+			if result.Status < 200 || result.Status >= 300 {
+				return nil, yamiboStatusError(result.Status, headers)
+			}
+			if len(body) == 0 {
+				return nil, yamiboBrowserError("百合会页面内容为空", "请稍后重试，或重新登录后再试。", nil)
+			}
+			return body, nil
+		}
+		if attempt == 0 {
+			err = b.solveChallenge(ctx, rawURL, baseURL, limiter)
+			if err == nil {
+				continue
+			}
+		} else {
+			err = yamiboBrowserError("百合会验证后仍拒绝访问，请稍后重新登录并回填", "请降低下载速度。", nil)
+		}
+		if ctx.Err() == nil {
+			b.close()
+		}
+		return nil, &transport.PermanentError{Err: err}
 	}
-	if result.Status < 200 || result.Status >= 300 {
-		return nil, yamiboStatusError(result.Status, headers)
-	}
-	if len(result.Body) == 0 {
-		return nil, yamiboBrowserError(
-			"百合会页面内容为空",
-			"请稍后重试，或重新登录后再试。",
-			nil,
-		)
-	}
-	return []byte(result.Body), nil
 }
 
 // yamiboFetchResult is what the fetcher page reports for one page request.
@@ -398,6 +380,7 @@ type yamiboFetchResult struct {
 	Status     int    `json:"status"`
 	URL        string `json:"url"`
 	RetryAfter string `json:"retryAfter"`
+	Server     string `json:"server"`
 	Body       string `json:"body"`
 }
 
@@ -416,7 +399,7 @@ func (b *yamiboBrowser) fetch(ctx context.Context, rawURL string) (yamiboFetchRe
 		try {
 			const res = await fetch(`+string(encoded)+`, {credentials: "include", redirect: "follow", signal: controller.signal});
 			const body = await res.text();
-			return {status: res.status, url: res.url, retryAfter: res.headers.get("retry-after") || "", body};
+			return {status: res.status, url: res.url, server: res.headers.get("server") || "", retryAfter: res.headers.get("retry-after") || "", body};
 		} finally {
 			clearTimeout(timer);
 		}
@@ -425,37 +408,47 @@ func (b *yamiboBrowser) fetch(ctx context.Context, rawURL string) (yamiboFetchRe
 
 // solveChallenge loads a blocked page in the tab and waits for the site's
 // script or the user to finish verification.
-func (b *yamiboBrowser) solveChallenge(ctx context.Context, rawURL, baseURL string) error {
-	pageCtx, cancel := yamiboBrowserLinkContext(b.tabCtx, ctx)
+func (b *yamiboBrowser) solveChallenge(ctx context.Context, rawURL, baseURL string, limiter *rate.Limiter) error {
+	b.verifying.Store(true)
+	defer b.verifying.Store(false)
+	pageCtx, cancel := b.operationContext(ctx, yamiboBrowserWAFWait)
 	defer cancel()
 	b.revealTab(pageCtx)
-	if _, err := chromedp.Run(pageCtx, chromedp.NavigateResponse(rawURL)); err != nil {
+	if err := limiter.Wait(pageCtx); err != nil {
 		return b.documentError(ctx, pageCtx, err)
 	}
-	deadline := time.Now().Add(yamiboBrowserWAFWait)
-	for {
-		body, err := b.pageHTML(pageCtx)
-		if err != nil {
+	if _, err := chromedp.Run(pageCtx, chromedp.NavigateResponse(rawURL)); err != nil {
+		var loadErr *chromedp.LoadError
+		if !errors.As(err, &loadErr) || !strings.Contains(loadErr.ErrorText, "ERR_ABORTED") {
 			return b.documentError(ctx, pageCtx, err)
 		}
-		if !isYamiboWAF(http.StatusOK, nil, body) {
-			if location, locErr := chromedp.Run(pageCtx, chromedp.Location()); locErr == nil && !sameYamiboOrigin(baseURL, location) {
-				return yamiboBrowserError(
-					"百合会页面跳转到了其他网站",
-					"为防止账号信息泄露，请求已停止；请稍后重试或联系网站管理员。",
-					nil,
-				)
+	}
+	// A blank DOM during a redirect or a header-only WAF page is not success.
+	// Wait for a same-origin forum document, then retry the exact requested URL.
+	type pageState struct {
+		URL   string `json:"url"`
+		Ready bool   `json:"ready"`
+	}
+	for {
+		state, err := chromedp.Run(pageCtx, chromedp.Evaluate[pageState](`({
+			url: location.href,
+			ready: document.readyState !== 'loading' &&
+				!!document.querySelector('#postlist, [id^="postmessage_"], #threadlist, #ct, #scform, a.xst, #um') &&
+				!document.querySelector('#loginform, .loginbox')
+		})`))
+		if err == nil {
+			if !sameYamiboOrigin(baseURL, state.URL) {
+				return yamiboBrowserError("百合会验证页面跳转到了其他网站", "请检查帖子链接。", nil)
 			}
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return yamiboBrowserError(
-				"百合会的网站安全验证拦截了页面请求",
-				"请在打开的浏览器窗口完成验证后重试；如仍被拦截，请稍后重试或联系网站管理员。",
-				nil,
-			)
+			if state.Ready {
+				limiter.SetLimit(min(limiter.Limit(), 1))
+				return nil
+			}
 		}
 		if err := sleepYamiboBrowser(pageCtx, yamiboBrowserPoll); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return yamiboBrowserError("等待百合会人工验证超时，请重新登录并回填", "请在验证窗口中完成验证。", nil)
+			}
 			return b.documentError(ctx, pageCtx, err)
 		}
 	}
@@ -508,16 +501,6 @@ func (b *yamiboBrowser) waitLoginForm(ctx, formCtx context.Context, baseURL stri
 			continue
 		}
 	}
-}
-
-func (b *yamiboBrowser) pageHTML(ctx context.Context) ([]byte, error) {
-	html, err := chromedp.Run(ctx, chromedp.Evaluate[string](
-		`document.documentElement ? document.documentElement.outerHTML : ""`,
-	))
-	if err != nil {
-		return nil, err
-	}
-	return []byte(html), nil
 }
 
 func (b *yamiboBrowser) operationContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
@@ -621,27 +604,6 @@ func yamiboBrowserHost(baseURL string) string {
 		return ""
 	}
 	return strings.ToLower(parsed.Hostname())
-}
-
-func yamiboNetworkHeaders(headers network.Headers) http.Header {
-	out := make(http.Header, len(headers))
-	for name, value := range headers {
-		switch typed := value.(type) {
-		case string:
-			out.Set(name, typed)
-		case []string:
-			for _, item := range typed {
-				out.Add(name, item)
-			}
-		case []any:
-			for _, item := range typed {
-				if text, ok := item.(string); ok {
-					out.Add(name, text)
-				}
-			}
-		}
-	}
-	return out
 }
 
 func sleepYamiboBrowser(ctx context.Context, duration time.Duration) error {

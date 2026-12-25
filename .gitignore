@@ -2,6 +2,19 @@
 
 # Downloaded library and generated metadata
 novels/
+*.failed.json
+.diagnostics.log*
+.library.lock
+.history.json
+/.cache/
+/.trash/
+
+# Local agent instructions and private working memory
+/AGENTS.md
+/MEMORY.md
+/.agents/
+/.memory/
+/.mygo/
 
 # IDE / Editor
 .vscode/
@@ -29,6 +42,8 @@ Desktop.ini
 dist/
 build/
 bin/
+/yuri-scraper
+/yuri_scraper
 
 # Environment
 .env

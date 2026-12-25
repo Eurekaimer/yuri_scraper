@@ -1,5 +1,13 @@
 # YuriScraper v0.7.0
 
+## Unreleased changes since v0.7.0
+
+- `gui` opens YURI, a MyGo desktop window for search, login, downloads and library recovery. Source builds now require Go 1.27.3+.
+- Yamibo can pause a download for manual verification in one visible browser window and resume at reduced speed.
+- Transient failures are retried in slower rounds. Use **回填失败章节** or `retry ID` to resume a partial book from its cache.
+
+## v0.7.0 release
+
 This release moves the application out of the user interface: the same download
 lifecycle now serves the terminal UI, a scriptable command line, and any future
 client, and the configured request budget is actually the budget in use.

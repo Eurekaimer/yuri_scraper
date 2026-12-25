@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>YURI</title>
+    <link rel="stylesheet" href="/app.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <h1>YURI</h1>
+      <nav>
+        <a href="#search">搜索</a><a href="#task">任务</a><a href="#library-panel">书库</a
+        ><a href="#account">账号</a>
+      </nav>
+      <span id="connection">正在连接</span>
+    </header>
+    <div id="notice" role="status" hidden></div>
+    <div id="verification" role="alert" hidden>
+      下载已暂停。请在弹出的百合会窗口中完成验证，程序会自动继续。验证后请保持窗口打开。
+    </div>
+    <main>
+      <div class="column">
+        <section id="search">
+          <h2>搜索</h2>
+          <form id="search-form" class="row">
+            <select aria-label="搜索来源" name="source">
+              <option value="yamibo">百合会</option>
+              <option value="52shuku">52书库</option>
+            </select>
+            <input aria-label="关键词" name="query" placeholder="书名或作者" required />
+            <button>搜索</button>
+          </form>
+          <div id="results" aria-live="polite"></div>
+          <details>
+            <summary>通过链接下载</summary>
+            <form id="url-form">
+              <div class="row">
+                <select aria-label="下载来源" name="source" id="url-source">
+                  <option value="yamibo">百合会</option>
+                  <option value="52shuku">52书库</option>
+                </select>
+                <input name="title" id="url-title" aria-label="书名" placeholder="书名（百合会必填）" />
+              </div>
+              <div class="row">
+                <input
+                  type="url"
+                  name="url"
+                  aria-label="作品链接"
+                  placeholder="作品链接 https://…"
+                  required
+                /><button>下载</button>
+              </div>
+            </form>
+          </details>
+        </section>
+        <section id="library-panel">
+          <h2>书库 <small id="library-count">—</small><button id="refresh-library">刷新</button></h2>
+          <div id="library" aria-live="polite"><p>正在读取书库…</p></div>
+        </section>
+      </div>
+      <div class="column">
+        <section id="account">
+          <h2>百合会账号 <small id="auth-badge">未登录</small></h2>
+          <form id="login-form" autocomplete="off" method="post">
+            <input name="username" aria-label="用户名" placeholder="用户名" required />
+            <div class="row">
+              <input name="password" aria-label="密码" placeholder="密码" type="password" required /><button>
+                登录
+              </button>
+            </div>
+          </form>
+          <p id="signed-in" hidden>已登录。若弹出验证窗口，请在窗口内完成验证。</p>
+        </section>
+        <section id="task">
+          <h2>下载任务 <small id="task-badge">待机中</small></h2>
+          <p id="task-empty">暂无任务</p>
+          <div id="task-active" hidden>
+            <strong id="task-title"></strong>
+            <p id="task-current"></p>
+            <progress id="progress-bar" max="1" value="0" aria-label="下载进度"></progress>
+            <p>
+              完成 <b id="progress-text"></b>　失败 <b id="metric-failed"></b>　缓存
+              <b id="metric-cached"></b>
+            </p>
+            <p id="task-detail"></p>
+            <p id="task-error" role="alert" hidden></p>
+            <div id="task-controls" class="row">
+              <label for="speed">速度</label>
+              <select id="speed">
+                <option value="1">1 慢速</option>
+                <option value="2" selected>2 标准</option>
+                <option value="3">3 快速</option>
+                <option value="4">4 高速</option>
+                <option value="5">5 极速</option>
+              </select>
+              <button id="cancel">取消任务</button>
+            </div>
+            <button id="retry-task" hidden>重试未完成章节</button>
+          </div>
+        </section>
+      </div>
+    </main>
+    <footer>已下载的章节会保留。遇到安全验证，请在弹出的浏览器中完成验证。</footer>
+  </body>
+</html>

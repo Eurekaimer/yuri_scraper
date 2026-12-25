@@ -3,6 +3,7 @@ package sites
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -46,6 +47,7 @@ type Yamibo struct {
 	loginDone       chan struct{}
 	browser         *yamiboBrowser
 	browserHeadless bool
+	verification    *yamiboVerification
 	cookie          string
 	authenticated   bool
 }
@@ -72,11 +74,20 @@ func NewYamiboWithPolicy(maxConcurrency int64, maxRPS float64) *Yamibo {
 	return y
 }
 
-func (y *Yamibo) Name() string                  { return SourceYamibo }
-func (y *Yamibo) BaseURL() string               { return y.baseURL }
-func (y *Yamibo) RequiresAuthentication() bool  { return true }
-func (y *Yamibo) MaxConcurrency() int64         { return y.maxConcurrency }
-func (y *Yamibo) MaxRequestsPerSecond() float64 { return y.maxRPS }
+func (y *Yamibo) Name() string                 { return SourceYamibo }
+func (y *Yamibo) BaseURL() string              { return y.baseURL }
+func (y *Yamibo) RequiresAuthentication() bool { return true }
+func (y *Yamibo) MaxConcurrency() int64 {
+	y.mu.RLock()
+	defer y.mu.RUnlock()
+	if y.browser != nil {
+		return 1
+	}
+	return y.maxConcurrency
+}
+func (y *Yamibo) MaxRequestsPerSecond() float64 {
+	return min(y.maxRPS, float64(y.limiter.Limit()))
+}
 func (y *Yamibo) IsAuthenticated() bool {
 	y.mu.RLock()
 	defer y.mu.RUnlock()
@@ -87,6 +98,7 @@ func (y *Yamibo) IsAuthenticated() bool {
 // The TUI uses Login and never asks users to copy browser cookies.
 func (y *Yamibo) SetCookie(cookie string) {
 	y.mu.Lock()
+	y.cancelVerificationLocked()
 	cancel, done, browser := y.loginCancel, y.loginDone, y.browser
 	y.loginCancel, y.loginDone, y.browser = nil, nil, nil
 	y.generation++
@@ -105,57 +117,15 @@ func (y *Yamibo) SetCookie(cookie string) {
 }
 
 func (y *Yamibo) document(ctx context.Context, rawURL string) (*goquery.Document, error) {
-	y.mu.RLock()
-	client, browser, generation := y.client, y.browser, y.generation
-	cookie, authenticated := y.cookie, y.authenticated || y.cookie != ""
-	y.mu.RUnlock()
-	if !authenticated {
-		return nil, &yamiboAuthError{"百合会需要登录", "请返回来源页使用账号密码登录。", nil}
+	if !sameYamiboOrigin(y.baseURL, rawURL) {
+		return nil, &yamiboAuthError{"百合会页面地址不在允许的站点范围内", "请检查帖子链接。", nil}
 	}
-
-	var data []byte
-	var err error
-	if browser != nil {
-		data, err = browser.document(ctx, y.baseURL, rawURL, y.limiter)
-		if err != nil {
-			if browser.closed.Load() || browser.tabCtx.Err() != nil {
-				y.markUnauthenticated(generation)
-			}
-			return nil, err
-		}
-	} else {
-		if err := y.limiter.Wait(ctx); err != nil {
-			return nil, yamiboRequestError(err)
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-		if err != nil {
-			return nil, yamiboRequestError(err)
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
-		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
-		req.Header.Set("Referer", y.baseURL+"forum.php")
-		if cookie != "" {
-			req.Header.Set("Cookie", cookie)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, yamiboRequestError(err)
-		}
-		defer resp.Body.Close()
-		reader := io.Reader(resp.Body)
-		if resp.StatusCode != http.StatusOK {
-			reader = io.LimitReader(resp.Body, 64<<10)
-		}
-		data, err = io.ReadAll(reader)
-		if err != nil {
-			return nil, yamiboRequestError(err)
-		}
-		if isYamiboWAF(resp.StatusCode, resp.Header, data) {
-			return nil, &yamiboAuthError{"百合会的网站安全验证拦截了请求", "请重新登录并在浏览器窗口完成验证。", nil}
-		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, yamiboStatusError(resp.StatusCode, resp.Header)
-		}
+	y.mu.RLock()
+	generation := y.generation
+	y.mu.RUnlock()
+	data, err := y.page(ctx, rawURL, generation)
+	if err != nil {
+		return nil, err
 	}
 	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(data))
 	if err != nil {
@@ -166,6 +136,80 @@ func (y *Yamibo) document(ctx context.Context, rawURL string) (*goquery.Document
 		return nil, &yamiboAuthError{"百合会会话已失效", "请重新输入账号密码登录。", nil}
 	}
 	return doc, nil
+}
+
+func (y *Yamibo) page(ctx context.Context, rawURL string, generation uint64) ([]byte, error) {
+	// Recheck admission after waiting: a peer may have switched this session
+	// from HTTP to a browser while we were queued for a rate token.
+	admitted := false
+	for {
+		y.mu.RLock()
+		client, cookie, browser, pending := y.client, y.cookie, y.browser, y.verification
+		valid := y.generation == generation && (y.authenticated || cookie != "")
+		y.mu.RUnlock()
+		switch {
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		case !valid:
+			return nil, &yamiboAuthError{"百合会需要登录", "请返回来源页使用账号密码登录。", nil}
+		case pending != nil:
+			if err := pending.wait(ctx); err != nil {
+				return nil, err
+			}
+		case browser != nil:
+			data, err := browser.document(ctx, y.baseURL, rawURL, y.limiter)
+			if err != nil && (browser.closed.Load() || browser.tabCtx.Err() != nil) {
+				y.markUnauthenticated(generation)
+			}
+			return data, err
+		case !admitted:
+			if err := y.limiter.Wait(ctx); err != nil {
+				return nil, yamiboRequestError(err)
+			}
+			admitted = true
+		default:
+			data, err := y.httpPage(ctx, client, cookie, rawURL)
+			if !errors.Is(err, errYamiboWAF) {
+				return data, err
+			}
+			if err := y.verify(ctx, generation, rawURL); err != nil {
+				return nil, err
+			}
+		}
+	}
+}
+
+func (y *Yamibo) httpPage(ctx context.Context, client *http.Client, cookie, rawURL string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, yamiboRequestError(err)
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+	req.Header.Set("Referer", y.baseURL+"forum.php")
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, yamiboRequestError(err)
+	}
+	defer resp.Body.Close()
+	reader := io.Reader(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		reader = io.LimitReader(reader, 64<<10)
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, yamiboRequestError(err)
+	}
+	if isYamiboWAF(resp.StatusCode, resp.Header, data) {
+		return nil, errYamiboWAF
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, yamiboStatusError(resp.StatusCode, resp.Header)
+	}
+	return data, nil
 }
 
 func (y *Yamibo) GetChapterList(ctx context.Context, bookURL string) ([]search.Chapter, error) {
@@ -179,11 +223,12 @@ func (y *Yamibo) GetChapterContent(ctx context.Context, chapterURL string) (stri
 		return "", err
 	}
 	selector := "td[id^='postmessage_'], div[id^='postmessage_']"
-	if match := yamiboPID.FindStringSubmatch(chapterURL); len(match) > 1 {
+	match := yamiboPID.FindStringSubmatch(chapterURL)
+	if len(match) > 1 {
 		selector = "#postmessage_" + match[1]
 	}
 	node := doc.Find(selector).First()
-	if node.Length() == 0 {
+	if node.Length() == 0 && match == nil {
 		node = doc.Find("div.pcb, td.t_f, div.t_f").First()
 	}
 	if node.Length() == 0 {

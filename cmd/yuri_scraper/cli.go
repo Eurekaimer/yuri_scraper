@@ -18,6 +18,7 @@ import (
 	"github.com/Eurekaimer/yuri_scraper/internal/app"
 	"github.com/Eurekaimer/yuri_scraper/internal/buildinfo"
 	"github.com/Eurekaimer/yuri_scraper/internal/diagnostics"
+	"github.com/Eurekaimer/yuri_scraper/internal/gui"
 	"github.com/Eurekaimer/yuri_scraper/internal/install"
 	"github.com/Eurekaimer/yuri_scraper/internal/library"
 	"github.com/Eurekaimer/yuri_scraper/internal/search"
@@ -32,7 +33,7 @@ type commandOptions struct {
 	config, outputDir, source, baseURL, title, format, binDir, root string
 	concurrency, retryCount                                         int
 	rateLimit                                                       float64
-	json, yes, help, debug, inPlace                                 bool
+	json, yes, help, debug, inPlace, noOpen                         bool
 }
 
 // Run executes a command. Result data goes to stdout; diagnostics and progress
@@ -186,6 +187,11 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	switch command {
 	case "tui":
 		return runTUI(ctx, service, false, stdout, stderr)
+	case "gui":
+		if err := gui.Run(ctx, service, stderr, !options.noOpen); err != nil {
+			return commandError(stderr, err, failureCode(ctx))
+		}
+		return 0
 	case "search", "query":
 		if err := authenticate(ctx, service, options.source, stderr); err != nil {
 			return commandError(stderr, err, failureCode(ctx))
@@ -253,7 +259,7 @@ func runTUI(ctx context.Context, service *app.Service, showLibrary bool, stdout,
 
 func knownCommand(command string) bool {
 	switch command {
-	case "help", "version", "tui", "search", "query", "download", "library", "list", "open", "reveal", "retry", "remove", "forget", "config", "install", "logs", "repair":
+	case "help", "version", "tui", "gui", "search", "query", "download", "library", "list", "open", "reveal", "retry", "remove", "forget", "config", "install", "logs", "repair":
 		return true
 	}
 	return false
@@ -305,6 +311,8 @@ func parseOptions(command string, args []string) (commandOptions, []string, map[
 	flags.BoolVar(&options.help, "h", false, "Show command help")
 	flags.BoolVar(&options.debug, "debug", false, "记录 52 书库请求耗时、状态和阶段，不记录凭据或搜索词")
 	switch command {
+	case "gui":
+		flags.BoolVar(&options.noOpen, "no-open", false, "Print a private local URL instead of opening the YURI desktop window")
 	case "search", "query", "download", "tui":
 		flags.StringVar(&options.source, "source", "52shuku", "Source: 52shuku/52书库 or yamibo/百合会")
 		flags.StringVar(&options.baseURL, "base-url", "", "Local HTTP fixture origin (52shuku only)")
@@ -380,7 +388,7 @@ func parseOptions(command string, args []string) (commandOptions, []string, map[
 
 func validateArguments(command string, args []string, options commandOptions) error {
 	switch command {
-	case "tui", "install", "list", "logs":
+	case "tui", "gui", "install", "list", "logs":
 		if len(args) != 0 {
 			return fmt.Errorf("%s does not accept positional arguments", command)
 		}
@@ -639,7 +647,7 @@ func failureCode(ctx context.Context) int {
 }
 
 func printRootHelp(writer io.Writer) {
-	fmt.Fprintln(writer, "Usage: yuri-scraper [--config FILE] [--output-dir DIR] [--debug] COMMAND [OPTIONS]\n\nWithout a command, opens the terminal interface.\nCommands: tui, search (query), download, library, list, open, reveal, retry, remove, forget, config show, install, logs, repair, version\nrepair: 重建已下载 EPUB 的章节与目录（repair FILE.epub [--in-place]）。\nlogs: 查看最近 100 条诊断日志；--debug: 开启请求级诊断。\nUse COMMAND --help for command options.\nExit codes: 0 success, 1 failure, 2 usage, 3 partial download, 130 canceled.")
+	fmt.Fprintln(writer, "Usage: yuri-scraper [--config FILE] [--output-dir DIR] [--debug] COMMAND [OPTIONS]\n\nWithout a command, opens the terminal interface.\nCommands: tui, gui, search (query), download, library, list, open, reveal, retry, remove, forget, config show, install, logs, repair, version\ngui: 启动本机 MyGo 图形界面（gui [--no-open]）。\nrepair: 重建已下载 EPUB 的章节与目录（repair FILE.epub [--in-place]）。\nlogs: 查看最近 100 条诊断日志；--debug: 开启请求级诊断。\nUse COMMAND --help for command options.\nExit codes: 0 success, 1 failure, 2 usage, 3 partial download, 130 canceled.")
 }
 func commandUsage(command string) string {
 	switch command {

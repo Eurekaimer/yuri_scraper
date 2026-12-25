@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -20,10 +19,6 @@ import (
 )
 
 const yamiboLoginPath = "member.php?mod=logging&action=login"
-
-// yamiboHeadlessLoginWait bounds the hidden browser attempt. A JavaScript
-// challenge finishes well within it; needing longer means a human is required.
-const yamiboHeadlessLoginWait = 25 * time.Second
 
 var yamiboFormhash = regexp.MustCompile(`(?i)name=["']formhash["'][^>]*value=["']([a-zA-Z0-9]+)["']`)
 
@@ -98,7 +93,17 @@ func sameYamiboOrigin(baseURL, rawURL string) bool {
 
 func newYamiboHTTPClient() *http.Client {
 	jar, _ := cookiejar.New(nil)
-	return &http.Client{Timeout: 20 * time.Second, Jar: jar}
+	return &http.Client{Timeout: 20 * time.Second, Jar: jar, CheckRedirect: yamiboRedirect}
+}
+
+func yamiboRedirect(req *http.Request, via []*http.Request) error {
+	if !sameYamiboOrigin(via[0].URL.String(), req.URL.String()) {
+		return errors.New("redirect leaves Yamibo")
+	}
+	if len(via) >= 10 {
+		return errors.New("too many redirects")
+	}
+	return nil
 }
 
 // Login keeps credentials in memory and uses a browser only for a security challenge.
@@ -143,42 +148,13 @@ func (y *Yamibo) Login(ctx context.Context, username, password string) error {
 	return nil
 }
 
-// browserLogin tries a hidden browser first, because a JavaScript challenge
-// needs no human and a window must not interrupt every search. Only when the
-// hidden attempt cannot finish does a visible window appear for verification.
+// Keep the challenged session visible: a later page may need human input.
 func (y *Yamibo) browserLogin(ctx context.Context, username, password string) (*yamiboBrowser, error) {
-	if !y.browserHeadless && !yamiboVisibleBrowserForced() {
-		headCtx, cancel := context.WithTimeout(ctx, yamiboHeadlessLoginWait)
-		browser, err := newYamiboBrowser(headCtx, true)
-		if err == nil {
-			err = browser.login(headCtx, y.baseURL, username, password)
-		}
-		cancel()
-		if err == nil {
-			return browser, nil
-		}
-		if browser != nil {
-			browser.close()
-		}
-		if ctx.Err() != nil {
-			return nil, err
-		}
-	}
 	browser, err := newYamiboBrowser(ctx, y.browserHeadless)
 	if err == nil {
 		err = browser.login(ctx, y.baseURL, username, password)
 	}
 	return browser, err
-}
-
-// yamiboVisibleBrowserForced lets a user skip the hidden attempt when the site
-// insists on interactive verification for every login.
-func yamiboVisibleBrowserForced() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("YURISCRAPER_YAMIBO_VISIBLE"))) {
-	case "1", "true", "yes":
-		return true
-	}
-	return false
 }
 
 func (y *Yamibo) nativeLogin(ctx context.Context, client *http.Client, username, password string) error {
@@ -223,6 +199,7 @@ func (y *Yamibo) beginLogin(parent context.Context) (context.Context, context.Ca
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	y.mu.Lock()
+	y.cancelVerificationLocked()
 	oldCancel, oldDone, oldBrowser := y.loginCancel, y.loginDone, y.browser
 	y.generation++
 	generation := y.generation
@@ -232,21 +209,8 @@ func (y *Yamibo) beginLogin(parent context.Context) (context.Context, context.Ca
 	}
 	copyClient := *client
 	copyClient.Jar, _ = cookiejar.New(nil)
+	copyClient.CheckRedirect = yamiboRedirect
 	y.client = &copyClient
-	loginClient := copyClient
-	redirect := loginClient.CheckRedirect
-	loginClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if !sameYamiboOrigin(y.baseURL, req.URL.String()) {
-			return errors.New("redirect leaves Yamibo")
-		}
-		if redirect != nil {
-			return redirect(req, via)
-		}
-		if len(via) >= 10 {
-			return errors.New("too many redirects")
-		}
-		return nil
-	}
 	y.loginCancel, y.loginDone, y.browser = cancel, done, nil
 	y.cookie, y.authenticated = "", false
 	y.mu.Unlock()
@@ -259,13 +223,14 @@ func (y *Yamibo) beginLogin(parent context.Context) (context.Context, context.Ca
 	if oldDone != nil {
 		<-oldDone
 	}
-	return ctx, cancel, done, &loginClient, generation
+	return ctx, cancel, done, &copyClient, generation
 }
 
 func (y *Yamibo) markUnauthenticated(generation uint64) {
 	y.mu.Lock()
 	var browser *yamiboBrowser
 	if y.generation == generation {
+		y.cancelVerificationLocked()
 		y.generation++
 		y.authenticated = false
 		y.cookie = ""
@@ -280,6 +245,7 @@ func (y *Yamibo) markUnauthenticated(generation uint64) {
 // Close releases any browser associated with this source.
 func (y *Yamibo) Close() error {
 	y.mu.Lock()
+	y.cancelVerificationLocked()
 	cancel, done, browser := y.loginCancel, y.loginDone, y.browser
 	y.loginCancel, y.loginDone, y.browser = nil, nil, nil
 	y.generation++

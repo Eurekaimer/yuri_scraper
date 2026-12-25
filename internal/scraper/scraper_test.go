@@ -539,7 +539,11 @@ func TestCancellationStopsWorkersAndRetryAfterWait(t *testing.T) {
 			var count atomic.Int64
 			adapter := &testAdapter{chapters: testChapters(20), fetch: func(ctx context.Context, rawURL string) (string, error) {
 				count.Add(1)
-				entered <- rawURL
+				select {
+				case entered <- rawURL:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
 				if retry {
 					return "", &transport.HTTPError{StatusCode: http.StatusTooManyRequests, Delay: time.Hour}
 				}
@@ -555,7 +559,7 @@ func TestCancellationStopsWorkersAndRetryAfterWait(t *testing.T) {
 			if final.Phase != "canceled" || !errors.Is(final.Error, context.Canceled) || final.OutputFile != "" {
 				t.Fatalf("unexpected cancellation: %+v", final)
 			}
-			if count.Load() > 2 {
+			if !retry && count.Load() > 2 {
 				t.Fatalf("canceled pipeline issued %d requests", count.Load())
 			}
 			if engine.running.Load() {
@@ -625,6 +629,94 @@ func TestRetryAfterControlsRetryTiming(t *testing.T) {
 	}
 }
 
+func TestBackfillRoundsRetryOnlyTransientFailures(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.RetryCount = 2
+	chapters := testChapters(4)
+	var mu sync.Mutex
+	calls := make(map[string]int)
+	var orderingError string
+	adapter := &testAdapter{chapters: chapters, fetch: func(_ context.Context, url string) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls[url]++
+		n := calls[url]
+		if n > 1 {
+			for _, chapter := range chapters {
+				if calls[chapter.URL] == 0 {
+					orderingError = "retry started before the initial round finished"
+				}
+			}
+		}
+		if n > 2 && calls[chapters[1].URL] < 2 {
+			orderingError = "next round started before the previous round finished"
+		}
+		switch url {
+		case chapters[0].URL:
+			if n < 3 {
+				return "", &transport.HTTPError{StatusCode: http.StatusServiceUnavailable}
+			}
+		case chapters[1].URL:
+			if n == 1 {
+				return "", &transport.HTTPError{StatusCode: http.StatusTooManyRequests}
+			}
+		case chapters[2].URL:
+			return "", &transport.PermanentError{Err: errors.New("verification unavailable")}
+		}
+		return "chapter content", nil
+	}}
+	final := terminalProgress(t, startTestBook(t, NewEngine(cfg), context.Background(), adapter, "https://example.test/rounds"))
+	if orderingError != "" {
+		t.Fatal(orderingError)
+	}
+	if calls[chapters[0].URL] != 3 || calls[chapters[1].URL] != 2 || calls[chapters[2].URL] != 1 || calls[chapters[3].URL] != 1 {
+		t.Fatalf("unexpected attempts: %v", calls)
+	}
+	if final.Phase != "partial" || final.Completed != 3 || final.Failed != 1 || final.CachedCount != 0 {
+		t.Fatalf("incorrect final counts: %+v", final)
+	}
+}
+
+func TestCancelDuringBackfillDelayPreservesLowerBudget(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Concurrency, cfg.RetryCount = 1, 2
+	cfg.RetryDelay = time.Hour
+	engine := NewEngine(cfg)
+	var calls atomic.Int64
+	adapter := &testAdapter{chapters: testChapters(1), fetch: func(context.Context, string) (string, error) {
+		calls.Add(1)
+		return "", &transport.HTTPError{StatusCode: http.StatusTooManyRequests, Delay: time.Hour}
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	progress := startTestBook(t, engine, ctx, adapter, "https://example.test/backfill-cancel")
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case event, ok := <-progress:
+			if !ok {
+				t.Fatal("closed before backfill")
+			}
+			if event.Phase != "backfilling" {
+				continue
+			}
+			workers, rate := engine.Budget()
+			if workers != 1 || rate != cfg.RateLimit/2 {
+				t.Fatalf("fallback increased lower budget: %d, %v", workers, rate)
+			}
+			cancel()
+			final := terminalProgress(t, progress)
+			if final.Phase != "canceled" || !errors.Is(final.Error, context.Canceled) || calls.Load() != 1 {
+				t.Fatalf("backfill cancellation failed: %+v, calls %d", final, calls.Load())
+			}
+			return
+		case <-timer.C:
+			t.Fatal("backfill did not start")
+		}
+	}
+}
+
 func TestAllFailedPagesKeepManifestWithoutPublishingEmptyBook(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.RetryCount = 5
@@ -639,6 +731,9 @@ func TestAllFailedPagesKeepManifestWithoutPublishingEmptyBook(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("untyped parser failure was blindly retried %d times", calls.Load())
+	}
+	if !strings.Contains(final.Error.Error(), "content selector no longer matches the page") {
+		t.Fatalf("all-failed error omitted actionable cause: %v", final.Error)
 	}
 	data, err := os.ReadFile(final.FailedFile)
 	if err != nil {
